@@ -3628,6 +3628,46 @@ with sync_playwright() as p:
         assert slot(target,3).locator('button').is_enabled()
     run_booking_test('STEP9品質 カレンダー/変更先の期限表示・描画後1msのクリック拒否',quality_calendar_deadline)
 
+    for mode in ['booking', 'reschedule']:
+        for activation in ['keyboard', 'mouse', 'other-input']:
+            def expired_calendar_focus(target, _, mode=mode, activation=activation):
+                if mode == 'reschedule':
+                    seed(target, 1)
+                    target.locator('#reservation-list .reschedule-button').first.click()
+                before = target.evaluate('localStorage.getItem(BookingStorage.key)')
+                write_count(target)
+                button = slot(target, 2).locator('button')
+                assert button.is_enabled()
+                target.evaluate("window.headingFocuses=0;document.getElementById('calendar-heading').addEventListener('focus',()=>headingFocuses++)")
+                if activation == 'keyboard':
+                    button.focus()
+                elif activation == 'other-input':
+                    target.locator('#booking-search').focus()
+                target.clock.run_for(1) # 描画時の受付期限ちょうどから1ms超過。
+                if activation == 'keyboard':
+                    target.keyboard.press('Enter')
+                elif activation == 'mouse':
+                    button.scroll_into_view_if_needed()
+                    box = button.bounding_box()
+                    target.mouse.click(box['x'] + box['width']/2, box['y'] + box['height']/2)
+                else:
+                    button.evaluate('(element)=>element.click()')
+                assert not target.locator('#reservation-dialog').evaluate('(element)=>element.open')
+                assert not target.locator('#reschedule-dialog').evaluate('(element)=>element.open')
+                assert '1時間前' in target.locator('#operation-status').inner_text()
+                assert slot(target, 2).locator('button').is_disabled()
+                if activation == 'keyboard':
+                    assert_focus(target, '#calendar-heading')
+                    target.keyboard.press('Tab')
+                    assert target.evaluate("document.activeElement.matches('button:enabled')")
+                else:
+                    assert target.evaluate('headingFocuses') == 0
+                    if activation == 'other-input':
+                        assert_focus(target, '#booking-search')
+                assert target.evaluate('backupWrites') == 0
+                assert target.evaluate('localStorage.getItem(BookingStorage.key)') == before
+            run_booking_test(f'STEP9 Low 期限切れ枠の焦点復元・保存不変 {mode}/{activation}', expired_calendar_focus)
+
     for resume_event in [False,True]:
         def clock_rollback(target, _, resume_event=resume_event):
             track_time_updates(target)

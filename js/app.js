@@ -397,10 +397,17 @@ function renderCalendar() {
         const deadlineMessage = '予約開始の1時間前までに確定してください。別の時間をお選びください。';
         if (deadlinePassed) button.title = deadlineMessage;
         button.setAttribute("aria-label", `${shortDate(date)}（${weekday}）${timeAt(slot)}–${timeAt(slot + 1)} ${deadlinePassed ? deadlineMessage : `空き・${rescheduleSnapshot ? "変更先を選択" : "予約入力を開く"}`}`);
-        button.addEventListener("click", () => {
+        button.addEventListener("click", (event) => {
           if (!Reservations.canAcceptStart(range.start)) {
+            const restoreFocus = event.detail === 0 && document.activeElement === button &&
+              !document.hidden && !document.querySelector('dialog[open]');
             byId('operation-status').textContent = deadlineMessage;
             renderCalendar();
+            if (restoreFocus) {
+              const heading = byId('calendar-heading');
+              heading.tabIndex = -1;
+              heading.focus();
+            }
             return;
           }
           openReservationDialog(date, slot);
