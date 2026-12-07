@@ -8,6 +8,7 @@
     <script src="js/ics-parser.js" defer></script>
     <script src="js/calendar.js" defer></script>
     <script src="js/reservations.js" defer></script>
+    <script src="js/availability-search.js" defer></script>
     <script src="js/storage.js" defer></script>
     <script src="js/reservation-list.js" defer></script>
     <script src="js/export.js" defer></script>
@@ -61,10 +62,30 @@
                 <span class="section-number">02</span>
                 週間カレンダー
               </h2>
-              <p class="description">緑の空き枠をクリックすると、予約入力画面が開きます。</p>
+              <p class="description">緑の空き枠をクリックすると、予約入力画面が開きます。予約開始の1時間前までに確定してください。</p>
             </div>
-            <span class="demo-label">STEP 8 / LOCAL</span>
+            <span class="demo-label">STEP 9 / LOCAL</span>
           </div>
+          <div class="availability-toolbar">
+            <button id="availability-toggle" class="button" type="button" aria-expanded="false" aria-controls="availability-panel">空き枠を探す</button>
+          </div>
+          <section id="availability-panel" class="availability-panel" aria-labelledby="availability-heading" hidden>
+            <h3 id="availability-heading">希望期間内の空き枠検索</h3>
+            <form id="availability-form" class="availability-form" novalidate>
+              <label for="availability-start">検索開始日<input id="availability-start" type="date" required></label>
+              <label for="availability-end">検索終了日<input id="availability-end" type="date" required></label>
+              <button class="button primary" type="submit">検索する</button>
+            </form>
+            <p class="description">日本時間・開始日と終了日を含め最大14日間。予約開始の1時間前まで受付します。</p>
+            <div id="availability-error" class="error-message" role="alert" tabindex="-1"></div>
+            <p id="availability-notice" role="status"></p>
+            <div id="availability-output" hidden>
+              <h3 id="availability-results-heading" tabindex="-1">空き枠の検索結果</h3>
+              <p id="availability-summary" role="status"></p>
+              <div id="availability-results"></div>
+              <button id="availability-more" class="button" type="button" hidden>もっと見る</button>
+            </div>
+          </section>
           <section id="reschedule-mode" class="reschedule-mode" aria-labelledby="reschedule-mode-heading" hidden>
             <h3 id="reschedule-mode-heading">日時変更モード：変更先の空き枠を選択してください</h3>
             <p id="reschedule-current"></p>

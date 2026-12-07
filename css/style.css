@@ -791,6 +791,17 @@ dialog .acknowledgement input { width: 18px; height: 18px; flex: 0 0 18px; margi
 #export-dialog { overflow-wrap: anywhere; font-size: 12px; }
 
 .backup-controls { border: 1px solid var(--line); background: #f5f0e2; margin: 16px 0; padding: 14px; display: grid; gap: 10px; min-width: 0; font-size: 12px; overflow-wrap: anywhere; }
+
+.availability-toolbar { margin: 12px 0; }
+.availability-panel { border: 1px solid var(--line); background: #f5f0e2; padding: 16px; margin: 12px 0 20px; min-width: 0; overflow-wrap: anywhere; }
+.availability-form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin: 14px 0; }
+.availability-form label { display: grid; gap: 6px; flex: 1 1 160px; min-width: 0; }
+.availability-form input { width: 100%; min-width: 0; box-sizing: border-box; }
+.availability-day { border-top: 1px solid var(--line); padding: 12px 0; min-width: 0; }
+.availability-day h4 { margin: 0 0 10px; }
+.availability-slots { display: flex; flex-wrap: wrap; gap: 8px; }
+.availability-slots .button { min-width: 66px; }
+#availability-summary, #availability-notice { white-space: pre-line; line-height: 1.7; }
 .backup-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 #backup-dialog, #restore-dialog { overflow-wrap: anywhere; max-height: calc(100dvh - 32px); overflow-y: auto; }
 #restore-file { display: block; width: 100%; min-width: 0; margin: 10px 0; font: inherit; }

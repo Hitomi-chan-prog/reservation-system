@@ -2,6 +2,11 @@
 window.Reservations = (() => {
   const fail = (message) => { throw new Error(message); };
   const isTime = (value) => Number.isSafeInteger(value) && Number.isFinite(new Date(value).getTime());
+  const canAcceptStart = (start, now = Date.now()) => isTime(start) && isTime(now) && start >= now + 3600000;
+  function checkDeadline(start, now = Date.now()) {
+    if (start <= now) fail('過去または開始済みの日時は予約できません。');
+    if (!canAcceptStart(start, now)) fail('予約開始の1時間前までに確定してください。別の時間をお選びください。');
+  }
   function input(name, email) {
     if (typeof name !== 'string' || typeof email !== 'string') fail('氏名とメールアドレスを入力してください。');
     name = name.trim();
@@ -67,7 +72,7 @@ window.Reservations = (() => {
     if (JSON.stringify(latest) !== JSON.stringify(current)) fail('保存直前に予約データが更新されました。内容を再確認してください。');
     const policy = resolveContext(context, request);
     checkDestination({ ...request, ...policy }, latest.filter(item => item.id !== request.excludeId));
-    BookingStorage.write(next);
+    BookingStorage.write(next, { beforeSetItem: () => checkDeadline(request.start) });
     policy.consume();
     return next;
   }
@@ -81,7 +86,7 @@ window.Reservations = (() => {
   function checkDestination({ start, end, icsStatus, externalAcknowledged, events }, current) {
     checkICS(icsStatus, externalAcknowledged);
     if (!validRange(start, end)) fail('予約は月〜金9:00〜18:00の30分枠を選択してください。');
-    if (start <= Date.now()) fail('過去または開始済みの日時は予約できません。');
+    checkDeadline(start);
     if ((icsStatus === 'ready' && events.some(event => event.status !== 'CANCELLED' && Calendar.overlaps(event, { start, end }))) ||
         current.some(item => item.status === 'confirmed' && Calendar.overlaps(item, { start, end }))) {
       fail('この枠にはICS予定または予約があるため登録できません。');
@@ -106,11 +111,11 @@ window.Reservations = (() => {
     const policy = resolveContext(context, request);
     checkICS(policy.icsStatus, policy.externalAcknowledged);
     if (!validRange(start, end)) fail('予約は月〜金9:00〜18:00の30分枠を選択してください。');
-    if (start <= Date.now()) fail('過去または開始済みの日時は予約できません。');
+    checkDeadline(start);
     const current = BookingStorage.read();
     checkDestination({ start, end, ...policy }, current);
     const now = Date.now();
-    if (start <= now) fail('開始済みの日時は予約できません。別の枠を選択してください。');
+    checkDeadline(start, now);
     const reservation = { id: uniqueId(current), ...normalized, start, end, status: 'confirmed', createdAt: now, cancelledAt: null };
     const next = [...current, reservation];
     return commit(next, current, context, request);
@@ -123,5 +128,5 @@ window.Reservations = (() => {
     BookingStorage.write(next);
     return next;
   }
-  return { input, validRange, validateData, register, cancel, reschedule, unchanged, configureContext };
+  return { input, validRange, validateData, canAcceptStart, register, cancel, reschedule, unchanged, configureContext };
 })();

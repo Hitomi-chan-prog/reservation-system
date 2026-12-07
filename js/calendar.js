@@ -2,10 +2,12 @@
 // 日付用DateはUTCの年月日を東京の暦日として使用。ブラウザのTZに依存しない。
 window.Calendar = (() => {
   const dayMs = 86400000;
-  function today() {
-    const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+  function today(now = Date.now()) {
+    const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(now));
     const get = (type) => Number(parts.find((p) => p.type === type).value);
-    return new Date(Date.UTC(get('year'), get('month') - 1, get('day')));
+    const date = new Date(0);
+    date.setUTCFullYear(get('year'), get('month') - 1, get('day'));
+    return date;
   }
   function startOfWeek(date) {
     return new Date(date.getTime() - ((date.getUTCDay() + 6) % 7) * dayMs);

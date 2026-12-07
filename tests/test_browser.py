@@ -18,6 +18,9 @@ with sync_playwright() as p:
     errors = []
     passed = []
     page.on('pageerror', lambda error: errors.append(str(error)))
+    # カレンダーでも受付期限を適用するため、初期ICS/UI検証もサンプルの週で時計を固定。
+    page.clock.install(time=datetime(2026,6,28,tzinfo=timezone.utc))
+    page.clock.pause_at(datetime(2026,6,29,tzinfo=timezone.utc))
     page.goto(os.environ.get('TEST_URL', (ROOT / 'index.html').as_uri()))
     assert page.locator('#calendar-body td').count() == 90
     assert page.locator('td.reserved').count() == 0
@@ -47,7 +50,7 @@ with sync_playwright() as p:
     assert page.locator('#calendar-body tr').nth(3).locator('td').nth(2).locator('button').count() == 1
     page.locator('td.busy').first.click()
     assert not page.locator('#reservation-dialog').evaluate('(e) => e.open')
-    page.locator('td button').first.click()
+    page.locator('td button:enabled').first.click()
     assert page.locator('#reservation-dialog').evaluate('(e) => e.open')
     page.locator('.close-button').click()
     page.locator('#ics-file').set_input_files(str(SAMPLE))
@@ -361,13 +364,23 @@ with sync_playwright() as p:
 
     def past(target, _):
         load_ics(target)
-        open_booking(target, 0) # 現在の9:00と同時
-        target.locator('#confirm-booking').click()
+        assert slot(target,0).locator('button').is_disabled()
+        # UIの選択不可を確認した後、入力画面を直接開き保存関数の保護も検証する。
+        target.evaluate('openReservationDialog(dateAt(0),0)')
+        target.locator('#customer-name').fill('過去の入力')
+        target.locator('#customer-email').fill('past@example.com')
+        # STEP9: UIでも期限超過を無効化。直接送信して保存側の拒否も継続検証する。
+        assert target.locator('#confirm-booking').is_disabled()
+        target.locator('#booking-form').evaluate('(form)=>form.requestSubmit()')
         assert '開始済み' in target.locator('#booking-error').inner_text()
         target.locator('#dismiss-booking').click()
         target.locator('#previous-week').click()
-        open_booking(target)
-        target.locator('#confirm-booking').click()
+        assert slot(target).locator('button').is_disabled()
+        target.evaluate('openReservationDialog(dateAt(0),2)')
+        target.locator('#customer-name').fill('過去の入力')
+        target.locator('#customer-email').fill('past@example.com')
+        assert target.locator('#confirm-booking').is_disabled()
+        target.locator('#booking-form').evaluate('(form)=>form.requestSubmit()')
         assert not read_bookings(target)
     run_booking_test('STEP3 過去・開始時刻一致の予約拒否', past)
 
@@ -563,8 +576,12 @@ with sync_playwright() as p:
         target.clock.run_for(15 * 3600000) # UTC15:00 = 東京の翌日0時
         assert target.evaluate('Calendar.today().toISOString()') == '2026-06-30T00:00:00.000Z'
         load_ics(target)
-        open_booking(target)
-        target.locator('#confirm-booking').click()
+        assert slot(target).locator('button').is_disabled()
+        target.evaluate('openReservationDialog(dateAt(0),2)')
+        target.locator('#customer-name').fill('過去の入力')
+        target.locator('#customer-email').fill('past@example.com')
+        assert target.locator('#confirm-booking').is_disabled()
+        target.locator('#booking-form').evaluate('(form)=>form.requestSubmit()')
         assert '過去' in target.locator('#booking-error').inner_text()
         target.locator('#dismiss-booking').click()
         # 火曜9:00は未来なので受理。
@@ -585,7 +602,8 @@ with sync_playwright() as p:
         load_ics(target)
         open_booking(target)
         target.clock.run_for(3600000) # ダイアログ中に10:00へ
-        target.locator('#confirm-booking').click()
+        assert target.locator('#confirm-booking').is_disabled()
+        target.locator('#booking-form').evaluate('(form)=>form.requestSubmit()')
         assert '開始済み' in target.locator('#booking-error').inner_text()
         assert not read_bookings(target)
     run_booking_test('STEP3 ダイアログ中の時刻経過を確定時再判定', time_recheck)
@@ -1221,7 +1239,8 @@ with sync_playwright() as p:
         assert '10:00' in target.locator('#reservation-list').inner_text()
         target.evaluate('importedEvents.clear()')
         target.clock.run_for(7200000)
-        target.locator('#confirm-reschedule').click()
+        assert target.locator('#confirm-reschedule').is_disabled()
+        target.locator('#confirm-reschedule').dispatch_event('click')
         assert '過去' in target.locator('#reschedule-error').inner_text()
     run_booking_test('STEP5 変更確定直前のICSと時刻の再判定', recheck)
 
@@ -2836,6 +2855,886 @@ with sync_playwright() as p:
         assert target.evaluate('backupURLs')==0 and target.evaluate('localStorage.getItem(BookingStorage.key)')==raw
         target.locator('#backup-dialog').press('Escape');assert_focus(target,'#save-backup')
     run_booking_test('STEP8 Medium 上限ちょうどの自アプリ実出力→復元・出力1バイト超過は全件停止',own_backup_size_limit)
+
+    # STEP9 第1段階: 保存時の受付期限だけを追加。検索・UIタイマーは後続段階。
+    def deadline_predicate(target, _):
+        assert target.evaluate('''() => {
+          const start=Calendar.slotRange(dateAt(0),2).start;
+          return [-1,0,1].map(delta=>Reservations.canAcceptStart(start,start-3600000+delta));
+        }''') == [True, True, False]
+        assert target.evaluate('''() => [NaN,Infinity,null,'123',1.5].every(
+          value=>!Reservations.canAcceptStart(value,0)&&!Reservations.canAcceptStart(7200000,value))''')
+    run_booking_test('STEP9 共通受付期限・1ms境界・不正時刻', deadline_predicate)
+
+    for prefix in ['booking', 'reschedule']:
+        for delta in [-1, 0, 1]:
+            def deadline_boundary(target, _, prefix=prefix, delta=delta):
+                prepare_context(target, prefix)
+                before = read_bookings(target)
+                raw = target.evaluate('localStorage.getItem(BookingStorage.key)')
+                write_count(target)
+                target.evaluate('''delta=>{window.deadlineNow=heldOptions.start-3600000+delta;
+                  Date.now=()=>deadlineNow;}''', delta)
+                result = direct_save(target, prefix)
+                assert result['saved'] == (delta <= 0), result
+                assert target.evaluate('backupWrites') == (1 if delta <= 0 else 0)
+                if delta > 0:
+                    assert '1時間前' in result['message']
+                    assert target.evaluate('localStorage.getItem(BookingStorage.key)') == raw
+                else:
+                    after = read_bookings(target)
+                    if prefix == 'booking':
+                        assert len(after) == len(before) + 1 and after[:-1] == before
+                    else:
+                        assert len(after) == len(before)
+                        changed = after[0]
+                        assert changed['start'] == target.evaluate('heldOptions.start')
+                        assert {k:v for k,v in changed.items() if k not in ['start','end']} == {
+                            k:v for k,v in before[0].items() if k not in ['start','end']}
+                        assert after[1:] == before[1:]
+                    assert not direct_save(target, prefix)['saved'] # 成功トークンの再利用禁止。
+                    assert target.evaluate('backupWrites') == 1
+            run_booking_test(f'STEP9 直接保存の受付期限 {prefix} now差分={delta}ms', deadline_boundary)
+
+        for phase in ['validate', 'serialize']:
+            def deadline_during_write(target, _, prefix=prefix, phase=phase):
+                prepare_context(target, prefix)
+                if prefix == 'booking':
+                    target.locator('#customer-name').fill('期限テスト')
+                    target.locator('#customer-email').fill('deadline@example.com')
+                target.evaluate("localStorage.setItem('step9-other','保持')")
+                raw = target.evaluate('localStorage.getItem(BookingStorage.key)')
+                write_count(target)
+                target.evaluate('''phase=>{
+                  window.deadlineNow=heldOptions.start-3600000;
+                  Date.now=()=>deadlineNow;
+                  const write=BookingStorage.write;
+                  window.expiredDuringWrite=false;
+                  BookingStorage.write=(items,options)=>{
+                    const validate=Reservations.validateData, stringify=JSON.stringify;
+                    const expire=()=>{expiredDuringWrite=true;deadlineNow+=1;};
+                    if(phase==='validate') Reservations.validateData=data=>{
+                      const result=validate(data);expire();return result;
+                    };
+                    else JSON.stringify=(...args)=>{
+                      const result=stringify(...args);expire();return result;
+                    };
+                    try {return write(items,options);}
+                    finally {Reservations.validateData=validate;JSON.stringify=stringify;BookingStorage.write=write;}
+                  };
+                }''', phase)
+                target.locator(f'#confirm-{prefix}').click()
+                error = '#booking-error' if prefix == 'booking' else '#reschedule-error'
+                dialog = '#reservation-dialog' if prefix == 'booking' else '#reschedule-dialog'
+                assert '1時間前' in target.locator(error).inner_text()
+                assert target.locator(dialog).evaluate('(el)=>el.open')
+                assert target.evaluate('expiredDuringWrite')
+                assert target.evaluate('backupWrites') == 0
+                assert target.evaluate('localStorage.getItem(BookingStorage.key)') == raw
+                assert target.evaluate("localStorage.getItem('step9-other')") == '保持'
+                assert not target.locator('#operation-status').inner_text()
+                if prefix == 'booking':
+                    assert target.locator('#customer-name').input_value() == '期限テスト'
+                # 保存拒否では操作トークンを消費しない。同じcontextを期限内に戻して再試行。
+                target.evaluate('deadlineNow=heldOptions.start-3600000')
+                assert direct_save(target, prefix)['saved']
+                assert target.evaluate('backupWrites') == 1
+            run_booking_test(f'STEP9 {phase}中の期限超過・setItemゼロ・入力保持・再試行 {prefix}', deadline_during_write)
+
+    def deadline_history_compatibility(target, _):
+        seed(target, 1)
+        original = read_bookings(target)
+        target.evaluate('Date.now=()=>Date.UTC(2026,6,10)')
+        assert target.evaluate('Reservations.validateData({version:1,reservations:BookingStorage.read()})') == original
+        assert not target.evaluate('Reservations.canAcceptStart(BookingStorage.read()[0].start)')
+        source = target.evaluate('ReservationBackup.serialize(BookingStorage.read())')
+        target.evaluate('localStorage.removeItem(BookingStorage.key);reloadReservations()')
+        restore_file(target, source)
+        write_count(target)
+        target.locator('#confirm-restore').click()
+        assert target.evaluate('backupWrites') == 1 and read_bookings(target) == original
+        target.reload()
+        assert read_bookings(target) == original
+        assert target.evaluate('''() => {const items=BookingStorage.read();
+          return ReservationExport.csv(items).includes(items[0].id);}''')
+        target.evaluate('reservations=Reservations.cancel(BookingStorage.read()[0].id)')
+        assert read_bookings(target)[0]['status'] == 'cancelled'
+        assert read_bookings(target)[1] == original[1]
+    run_booking_test('STEP9 期限切れ履歴の全件検証・JSON復元/再読込・CSV・取消互換', deadline_history_compatibility)
+
+    # STEP9 第2段階: HTMLには接続せず、計算モジュールだけをテスト画面へ読み込む。
+    def run_search_test(label, callback, timezone_id='America/Los_Angeles'):
+        def isolated_search(target, context):
+            target.add_script_tag(path=str(ROOT / 'js/availability-search.js'))
+            callback(target, context)
+        run_booking_test(label, isolated_search, timezone_id)
+
+    def search_result(target, start='2026-06-29', end='2026-06-29', now='2026-06-28T15:00:00Z'):
+        return target.evaluate('''args=>AvailabilitySearch.calculate({
+          criteria:{startDate:args.start,endDate:args.end},now:Date.parse(args.now),
+          icsStatus:'unloaded',reservations:[]})''', {'start':start,'end':end,'now':now})
+
+    for length in [1,7,8,14,15]:
+        def period_length(target, _, length=length):
+            end = (datetime(2026,6,29)+timedelta(days=length-1)).strftime('%Y-%m-%d')
+            if length == 15:
+                try: search_result(target, end=end)
+                except Exception as error: assert '14暦日' in str(error)
+                else: raise AssertionError('15日が受理された')
+                return
+            result=search_result(target,end=end)
+            assert result['criteria']['dayCount']==length and len(result['days'])==length
+            assert result['days'][0]['date']=='2026-06-29' and result['days'][-1]['date']==end
+            assert result['total']==sum(day['count'] for day in result['days'])
+        run_search_test(f'STEP9検索 両端を含む期間 {length}暦日',period_length)
+
+    for start,end in [('', '2026-06-29'),('2026-06-29',''),('2026-06-28','2026-06-29'),
+                      ('2026-06-30','2026-06-29'),('2026-02-30','2026-03-01'),
+                      ('2026-13-01','2026-13-02'),('2026-06-00','2026-06-29'),
+                      ('2026-6-29','2026-06-29'),('bad','bad'),('2025-02-29','2025-03-01')]:
+        def invalid_search(target, _, start=start, end=end):
+            result=target.evaluate('''args=>{
+              try {AvailabilitySearch.calculate({criteria:{startDate:args[0],endDate:args[1]},
+                now:Date.parse('2026-06-28T15:00:00Z'),icsStatus:'unloaded',reservations:[]});return '';}
+              catch(error){return error.message;}
+            }''',[start,end])
+            assert result
+        run_search_test(f'STEP9検索 不正条件拒否 {start!r}/{end!r}',invalid_search)
+
+    for timezone_id in ['Asia/Tokyo','America/Los_Angeles']:
+        for now,start,end in [('2026-12-04T14:59:59.999Z','2026-12-05','2026-12-18'),
+                              ('2026-12-04T15:00:00Z','2026-12-06','2026-12-19'),
+                              ('2026-12-30T15:00:00Z','2027-01-01','2027-01-14'),
+                              ('2028-02-27T15:00:00Z','2028-02-29','2028-03-13')]:
+            def initial_search_period(target, _, now=now, start=start, end=end):
+                result=target.evaluate('value=>AvailabilitySearch.defaultPeriod(Date.parse(value))',now)
+                assert result=={'startDate':start,'endDate':end}
+                result=search_result(target,start,end,now)
+                assert result['criteria']['dayCount']==14
+            run_search_test(f'STEP9検索 初期期間/JST境界 {timezone_id}/{now}',initial_search_period,timezone_id)
+
+    for start,end,now in [('2026-06-30','2026-07-02','2026-06-29T15:00:00Z'),
+                          ('2026-12-31','2027-01-02','2026-12-30T15:00:00Z'),
+                          ('2028-02-28','2028-03-01','2028-02-27T15:00:00Z')]:
+        def calendar_boundary(target, _, start=start,end=end,now=now):
+            result=search_result(target,start,end,now)
+            assert result['criteria']['dayCount']==3
+            assert [day['date'] for day in result['days']]==[
+                (datetime.fromisoformat(start)+timedelta(days=i)).strftime('%Y-%m-%d') for i in range(3)]
+        run_search_test(f'STEP9検索 月末/年末/閏日 {start}',calendar_boundary)
+
+    def working_slots(target, _):
+        result=search_result(target)
+        day=result['days'][0]
+        assert day['isBusinessDay'] and day['count']==18 and result['total']==18
+        first=int(datetime(2026,6,29,tzinfo=timezone.utc).timestamp()*1000)
+        assert day['slots']==[{'start':first+i*1800000,'end':first+(i+1)*1800000} for i in range(18)]
+        weekend=search_result(target,'2026-07-04','2026-07-05')
+        assert len(weekend['days'])==2 and weekend['total']==0
+        assert all(not d['isBusinessDay'] and d['count']==0 and d['slots']==[] for d in weekend['days'])
+    run_search_test('STEP9検索 営業18枠・JST/UTC・順序・週末日付保持',working_slots)
+
+    for offset in [-1,0,1]:
+        def search_deadline(target, _, offset=offset):
+            result=target.evaluate('''offset=>AvailabilitySearch.calculate({
+              criteria:{startDate:'2026-06-29',endDate:'2026-06-29'},
+              now:Date.UTC(2026,5,29)+offset,icsStatus:'unloaded',reservations:[]})''',offset)
+            assert result['total']==(16 if offset<=0 else 15)
+            assert result['days'][0]['slots'][0]['start']==int(datetime(2026,6,29,1,tzinfo=timezone.utc).timestamp()*1000)+(0 if offset<=0 else 1800000)
+        run_search_test(f'STEP9検索 受付期限の1ms境界 now差分={offset}',search_deadline)
+
+    def search_overlaps(target, _):
+        result=target.evaluate('''()=>{
+          const date=new Date(Date.UTC(2026,5,29)), range=i=>Calendar.slotRange(date,i);
+          const reservations=[{...range(0),status:'confirmed'},{...range(1),status:'cancelled'}];
+          const events=[{...range(2),status:'CONFIRMED'},{...range(3),status:'CANCELLED'},
+            {start:range(4).start+1,end:range(4).end-1,status:'TENTATIVE'},
+            {start:range(0).start-3600000,end:range(0).start,status:'CONFIRMED'},
+            {start:range(17).end,end:range(17).end+3600000,status:'CONFIRMED'}];
+          return AvailabilitySearch.calculate({criteria:{startDate:'2026-06-29',endDate:'2026-06-29'},
+            now:Date.UTC(2026,5,28,15),icsStatus:'ready',reservations,events});
+        }''')
+        first=int(datetime(2026,6,29,tzinfo=timezone.utc).timestamp()*1000)
+        assert result['total']==15
+        assert [s['start'] for s in result['days'][0]['slots']]==[first+i*1800000 for i in range(18) if i not in [0,2,4]]
+    run_search_test('STEP9検索 確定/取消・ICS/TENTATIVE・部分重複・端点一致',search_overlaps)
+
+    def all_reservations_search(target, _):
+        seed(target,42)
+        result=target.evaluate('''()=>AvailabilitySearch.calculate({
+          criteria:{startDate:'2026-06-29',endDate:'2026-07-01'},now:Date.UTC(2026,5,28,15),
+          icsStatus:'unloaded',reservations:BookingStorage.read()})''')
+        assert [d['count'] for d in result['days']]==[0,0,12] and result['total']==12
+        assert result['days'][2]['slots'][0]['start']==int(datetime(2026,7,1,3,tzinfo=timezone.utc).timestamp()*1000)
+    run_search_test('STEP9検索 21件目以降を含む全42確定予約を反映',all_reservations_search)
+
+    def whole_period_total(target, _):
+        result=target.evaluate('''()=>{
+          const reservations=[];
+          for(let i=0;i<14;i++){
+            const date=new Date(Date.UTC(2026,5,29+i));
+            if([0,6].includes(date.getUTCDay()))continue;
+            for(let slot=0;slot<18;slot++)reservations.push({...Calendar.slotRange(date,slot),status:'confirmed'});
+          }
+          const input={criteria:{startDate:'2026-06-29',endDate:'2026-07-12'},now:Date.UTC(2026,5,28,15),icsStatus:'unloaded'};
+          return [AvailabilitySearch.calculate({...input,reservations}),
+            AvailabilitySearch.calculate({...input,reservations:reservations.slice(0,90)})];
+        }''')
+        assert result[0]['total']==0 and len(result[0]['days'])==14
+        assert result[1]['total']==90 and sum(d['count'] for d in result[1]['days'][:7])==0
+        assert sum(d['count'] for d in result[1]['days'][7:])==90
+    run_search_test('STEP9検索 全期間0件と前半0/後半のみ空きの区別',whole_period_total)
+
+    for state in ['unloaded','ready','loading','error']:
+        def search_ics_state(target, _, state=state):
+            result=target.evaluate('''icsStatus=>AvailabilitySearch.calculate({
+              criteria:{startDate:'2026-06-29',endDate:'2026-07-05'},now:Date.UTC(2026,5,28,15),
+              icsStatus,reservations:[],events:[{start:Date.UTC(2026,5,28),end:Date.UTC(2026,6,6),status:'CONFIRMED'}]})''',state)
+            assert len(result['days'])==7
+            if state in ['loading','error']:
+                assert result['total'] is None and all(d['count'] is None and not d['slots'] for d in result['days'])
+            else: assert result['total']==(0 if state=='ready' else 90)
+        run_search_test(f'STEP9検索 ICS状態別の計算結果 {state}',search_ics_state)
+
+    def pure_search(target, _):
+        result=target.evaluate('''()=>{
+          const criteria=Object.freeze({startDate:'2026-06-29',endDate:'2026-06-29'});
+          const reservations=Object.freeze([Object.freeze({...Calendar.slotRange(new Date(Date.UTC(2026,5,29)),0),status:'confirmed'})]);
+          const events=Object.freeze([Object.freeze({start:Date.UTC(2026,5,29,1),end:Date.UTC(2026,5,29,1,30),status:'CONFIRMED'})]);
+          const before=JSON.stringify({criteria,reservations,events});
+          const create=document.createElement, get=Storage.prototype.getItem, set=Storage.prototype.setItem;
+          const timeout=window.setTimeout, interval=window.setInterval;
+          const forbidden=()=>{throw Error('unexpected DOM/storage/timer access')};
+          try{
+            document.createElement=forbidden;Storage.prototype.getItem=forbidden;Storage.prototype.setItem=forbidden;
+            window.setTimeout=forbidden;window.setInterval=forbidden;
+            const result=AvailabilitySearch.calculate({criteria,now:Date.UTC(2026,5,28,15),icsStatus:'ready',reservations,events});
+            const unchanged=before===JSON.stringify({criteria,reservations,events});
+            result.days[0].slots[0].start=0;
+            return {total:result.total,unchanged,afterMutation:before===JSON.stringify({criteria,reservations,events})};
+          }finally{document.createElement=create;Storage.prototype.getItem=get;Storage.prototype.setItem=set;window.setTimeout=timeout;window.setInterval=interval;}
+        }''')
+        assert result=={'total':16,'unchanged':True,'afterMutation':True}
+    run_search_test('STEP9検索 入力凍結・結果変更でも入力不変・DOM/保存/タイマー非依存',pure_search)
+
+    def invalid_calculation_data(target, _):
+        assert target.evaluate('''()=>{
+          const input={criteria:{startDate:'2026-06-29',endDate:'2026-06-29'},now:Date.UTC(2026,5,28,15),icsStatus:'ready',events:[],reservations:[]};
+          const cases=[{reservations:null},{reservations:[{start:NaN,end:1,status:'confirmed'}]},
+            {reservations:[{start:1,end:2,status:'unknown'}]},{events:null},
+            {events:[{start:3,end:2,status:'CONFIRMED'}]},{icsStatus:'unknown'},{now:NaN}];
+          return cases.every(value=>{try{AvailabilitySearch.calculate({...input,...value});return false;}catch(e){return true;}});
+        }''')
+    run_search_test('STEP9検索 不正な判定入力・現在時刻・ICS状態を拒否',invalid_calculation_data)
+
+    # STEP9 第3段階: 手動検索画面・既存予約入力との接続。自動更新は後続段階。
+    def search_ui(target, start='2026-06-29', end='2026-06-29'):
+        if not target.locator('#availability-panel').is_visible():
+            target.locator('#availability-toggle').click()
+        target.locator('#availability-start').fill(start)
+        target.locator('#availability-end').fill(end)
+        target.locator('#availability-form button[type=submit]').click()
+
+    def ui_search_toggle(target, _):
+        assert target.locator('#availability-panel').is_hidden()
+        target.locator('#availability-toggle').click()
+        assert target.locator('#availability-start').input_value()=='2026-06-30'
+        assert target.locator('#availability-end').input_value()=='2026-07-13'
+        assert target.locator('#availability-results .availability-day').count()==0
+        search_ui(target, '2026-07-01', '2026-07-03')
+        assert target.locator('.availability-day').count()==3
+        target.locator('#availability-toggle').click()
+        assert target.locator('#availability-panel').is_hidden()
+        assert target.locator('.availability-day').count()==0
+        target.locator('#availability-toggle').click()
+        assert target.locator('#availability-start').input_value()=='2026-07-01'
+        assert target.locator('#availability-end').input_value()=='2026-07-03'
+        assert target.locator('#availability-output').is_hidden()
+        assert target.locator('#availability-toggle').get_attribute('aria-expanded')=='true'
+        assert target.evaluate('localStorage.getItem(BookingStorage.key)') is None
+    run_booking_test('STEP9画面 開閉・初回期間・条件保持・再展開で検索しない',ui_search_toggle)
+
+    for length in [1,7,8,14]:
+        def ui_search_days(target, _, length=length):
+            end=(datetime(2026,6,29)+timedelta(days=length-1)).strftime('%Y-%m-%d')
+            search_ui(target,end=end)
+            assert target.locator('.availability-day').count()==min(7,length)
+            if length>7:
+                target.locator('#availability-more').click()
+                assert target.locator('.availability-day').count()==length
+                assert target.locator('#availability-more').is_hidden()
+                assert target.locator('.availability-day').last.get_attribute('data-date')==end
+                target.locator('#availability-form button').click()
+                assert target.locator('.availability-day').count()==7
+                assert target.locator('#availability-more').is_visible()
+            else: assert target.locator('#availability-more').is_hidden()
+            dates=target.locator('.availability-day').evaluate_all('(els)=>els.map(el=>el.dataset.date)')
+            assert dates==sorted(dates)
+        run_booking_test(f'STEP9画面 {length}暦日・もっと見る・手動再検索7日',ui_search_days)
+
+    def ui_dirty_and_invalid(target, _):
+        search_ui(target)
+        target.locator('#availability-end').fill('2026-07-01')
+        assert target.locator('#availability-output').is_hidden()
+        assert target.locator('.availability-slots button').count()==0
+        target.locator('#availability-form button').click()
+        assert target.locator('.availability-day').count()==3
+        for start,end,message in [('', '2026-07-01','入力'),('2026-06-28','2026-06-29','今日以降'),
+                                  ('2026-06-30','2026-06-29','終了日以前'),('2026-06-29','2026-07-13','14暦日')]:
+            search_ui(target,start,end)
+            assert message in target.locator('#availability-error').inner_text()
+            assert target.locator('.availability-day').count()==0
+        assert target.evaluate('localStorage.getItem(BookingStorage.key)') is None
+    run_booking_test('STEP9画面 条件変更後の消去・未入力/過去/逆転/15日エラー',ui_dirty_and_invalid)
+
+    def ui_zero_and_weekend(target, _):
+        search_ui(target,'2026-07-04','2026-07-05')
+        assert target.locator('.availability-day').count()==2
+        assert target.locator('.availability-day').first.inner_text().endswith('この日は予約を受け付けていません。')
+        assert 'ご指定の期間には' in target.locator('#availability-summary').inner_text()
+        target.evaluate('''()=>{
+          const data=[];
+          for(let i=0;i<7;i++){
+            const date=new Date(Date.UTC(2026,5,29+i));
+            if([0,6].includes(date.getUTCDay()))continue;
+            for(let slot=0;slot<18;slot++)data.push({id:`occupied-${i}-${slot}`,name:'予約',email:'a@example.com',
+              ...Calendar.slotRange(date,slot),status:'confirmed',createdAt:1,cancelledAt:null});
+          } BookingStorage.write(data);
+        }''')
+        search_ui(target,end='2026-07-12')
+        assert 'この日は空いている時間がありません。' in target.locator('.availability-day').first.inner_text()
+        assert '期間全体の空き枠：90件' in target.locator('#availability-summary').inner_text()
+        assert 'ご指定の期間には' not in target.locator('#availability-summary').inner_text()
+    run_booking_test('STEP9画面 土日・日別0件・前半0/後半ありの全体判定',ui_zero_and_weekend)
+
+    for state in ['unloaded','ready','loading','error']:
+        def ui_ics_states(target, _, state=state):
+            if state=='ready': load_ics(target)
+            elif state=='error': load_ics(target,'bad ICS','broken.ics')
+            elif state=='loading':
+                target.evaluate('''()=>{FileReader=class {readAsText(){}};
+                  showSelectedFiles([new File(['pending'],'pending.ics')]);}''')
+            search_ui(target,end='2026-07-05')
+            summary=target.locator('#availability-summary').inner_text()
+            assert target.locator('.availability-day').count()==7
+            if state in ['loading','error']:
+                assert target.locator('.availability-slots button').count()==0
+                assert 'ご指定の期間には' not in summary
+                assert 'この日は空いている時間がありません。' not in target.locator('#availability-results').inner_text()
+                assert ('予定を確認しています' if state=='loading' else '予定を確認できませんでした') in summary
+                if state=='error': assert 'ファイルを選択' in summary
+            else:
+                assert target.locator('.availability-slots button').count()==88
+                assert ('ほかの予定をまだ確認できていないため' if state=='unloaded' else '最新性は保証されません') in summary
+        run_booking_test(f'STEP9画面 ICS状態別案内・候補選択可否 {state}',ui_ics_states)
+
+    for failure in ['denied','corrupt']:
+        def ui_storage_failure(target, _, failure=failure):
+            search_ui(target)
+            if failure=='denied':
+                target.evaluate("()=>{Storage.prototype.getItem=function(){throw Error('denied')};}")
+            else: target.evaluate("localStorage.setItem(BookingStorage.key,'broken')")
+            target.locator('#availability-form button').click()
+            assert '空き状況を確認できませんでした' in target.locator('#availability-error').inner_text()
+            assert target.locator('.availability-slots button').count()==0
+            assert target.locator('#availability-output').is_hidden()
+            if failure=='corrupt': assert target.evaluate('localStorage.getItem(BookingStorage.key)')=='broken'
+        run_booking_test(f'STEP9画面 保存取得失敗で古い候補を消去 {failure}',ui_storage_failure)
+
+    for reason in ['reservation','deadline','ics','loading','error','storage']:
+        def ui_click_recheck(target, _, reason=reason):
+            search_ui(target)
+            button=target.locator('.availability-slots button').first
+            start=int(button.get_attribute('data-start'))
+            target.evaluate("window.oldCandidate=document.querySelector('.availability-slots button')")
+            if reason=='reservation':
+                target.evaluate('''start=>BookingStorage.write([{id:'late',name:'別予約',email:'late@example.com',
+                  start,end:start+1800000,status:'confirmed',createdAt:1,cancelledAt:null}])''',start)
+            elif reason=='deadline': target.clock.run_for(1)
+            elif reason=='ics': load_ics(target,event('late-ics',start='20260629T100000',end='20260629T103000'))
+            elif reason=='error': load_ics(target,'bad ICS','bad.ics')
+            elif reason=='loading':
+                target.evaluate("FileReader=class{readAsText(){}};showSelectedFiles([new File(['x'],'x.ics')])")
+            else: target.evaluate("()=>{Storage.prototype.getItem=function(){throw Error('denied')};}")
+            # STEP9第4段階: ICS通知で候補が消える。保持した旧DOMからの操作も拒否する。
+            if reason in ['ics','loading','error']: target.evaluate('oldCandidate.click()')
+            else: button.click()
+            assert not target.locator('#reservation-dialog').evaluate('(el)=>el.open')
+            assert target.locator(f'.availability-slots button[data-start="{start}"]').count()==0
+            if reason=='storage': assert '予約情報を確認できませんでした' in target.locator('#availability-error').inner_text()
+            elif reason in ['ics','loading','error']:
+                expected={'ics':'読み込んだICS予定','loading':'予定を確認しています','error':'予定を確認できませんでした'}[reason]
+                assert expected in target.locator('#availability-summary').inner_text()
+            else: assert '選択された時間は予約できなくなりました' in target.locator('#availability-notice').inner_text()
+        run_booking_test(f'STEP9画面 候補クリック直前の最新状態再判定 {reason}',ui_click_recheck)
+
+    for outcome in ['success','dismiss','escape','close-icon']:
+        def ui_search_booking_end(target, _, outcome=outcome):
+            target.locator('#next-week').click()
+            expected_week=target.locator('#week-label').inner_text()
+            search_ui(target,'2026-06-30','2026-07-01')
+            first=target.locator('.availability-slots button').first
+            start=int(first.get_attribute('data-start'))
+            first.click()
+            assert target.evaluate('selectedRange.start')==start
+            assert '2026年6月30日' in target.locator('#selected-slot').inner_text()
+            assert target.locator('#confirm-booking').is_disabled()
+            if outcome=='success':
+                target.locator('#customer-name').fill('検索から予約')
+                target.locator('#customer-email').fill('search@example.com')
+                target.locator('#booking-external-ack').check()
+                target.locator('#confirm-booking').click()
+                assert read_bookings(target)[0]['start']==start
+                assert '予約を登録しました' in target.locator('#operation-status').inner_text()
+            elif outcome=='dismiss': target.locator('#dismiss-booking').click()
+            elif outcome=='escape': target.locator('#reservation-dialog').press('Escape')
+            else: target.locator('#reservation-dialog .close-button').click()
+            target.locator('#reservation-dialog').wait_for(state='hidden')
+            assert target.locator('#availability-panel').is_hidden()
+            assert target.locator('#week-label').inner_text()==expected_week
+            assert target.locator('#availability-start').input_value()=='2026-06-30'
+            assert target.locator('#availability-end').input_value()=='2026-07-01'
+            assert_focus(target,'#availability-toggle')
+            if outcome!='success': assert target.evaluate('localStorage.getItem(BookingStorage.key)') is None
+            target.locator('#availability-toggle').click()
+            assert target.locator('#availability-output').is_hidden()
+        run_booking_test(f'STEP9画面 検索予約の終了・元週/条件/焦点の復帰 {outcome}',ui_search_booking_end)
+
+    for failure in ['input','save','consent']:
+        def ui_booking_failure(target, _, failure=failure):
+            search_ui(target,'2026-06-30','2026-06-30')
+            target.locator('.availability-slots button').first.click()
+            target.locator('#customer-name').fill('保持する入力')
+            target.locator('#customer-email').fill('search@example.com')
+            if failure!='consent': target.locator('#booking-external-ack').check()
+            if failure=='input': target.locator('#customer-email').fill('bad')
+            if failure=='save': target.evaluate("()=>{Storage.prototype.setItem=function(){throw Error('quota')};}")
+            target.locator('#booking-form').evaluate('(form)=>form.requestSubmit()')
+            assert target.locator('#booking-error').inner_text()
+            assert target.locator('#reservation-dialog').evaluate('(el)=>el.open')
+            assert target.locator('#availability-panel').is_visible()
+            assert target.locator('#customer-name').input_value()=='保持する入力'
+            assert target.evaluate('localStorage.getItem(BookingStorage.key)') is None
+        run_booking_test(f'STEP9画面 検索経由の失敗は入力保持・保存不変 {failure}',ui_booking_failure)
+
+    def ui_modes(target, _):
+        seed(target,1)
+        search_ui(target)
+        target.locator('#reservation-list .reschedule-button').first.click()
+        assert target.locator('#availability-panel').is_hidden()
+        assert target.locator('#availability-toggle').is_disabled()
+        assert target.locator('.availability-day').count()==0
+        target.locator('#stop-reschedule').click()
+        assert target.locator('#availability-toggle').is_enabled()
+        search_ui(target)
+        target.evaluate("location.hash='admin'")
+        target.locator('#admin-view').wait_for(state='visible')
+        assert target.locator('#availability-panel').is_hidden()
+        target.evaluate("location.hash=''")
+        target.locator('#booking-view').wait_for(state='visible')
+        target.locator('#availability-toggle').click()
+        assert target.locator('#availability-start').input_value()=='2026-06-29'
+        assert target.locator('#availability-output').is_hidden()
+    run_booking_test('STEP9画面 日時変更/管理者モードとの分離・条件保持',ui_modes)
+
+    def ui_direct_calendar(target, _):
+        search_ui(target)
+        open_booking(target)
+        target.locator('#dismiss-booking').click()
+        assert target.locator('#availability-panel').is_visible()
+        assert target.locator('#availability-output').is_visible()
+        assert target.locator('.availability-slots button').count()==16
+        assert target.evaluate('localStorage.getItem(BookingStorage.key)') is None
+    run_booking_test('STEP9画面 通常カレンダー入力中止に検索専用終了を適用しない',ui_direct_calendar)
+
+    def ui_search_layout(target, _):
+        search_ui(target,end='2026-07-12')
+        for width in [1440,390]:
+            target.set_viewport_size({'width':width,'height':900})
+            assert target.evaluate('document.documentElement.scrollWidth<=innerWidth')
+            assert target.locator('#availability-panel').evaluate('(el)=>el.scrollWidth<=el.clientWidth')
+        target.locator('#availability-toggle').focus()
+        target.keyboard.press('Tab')
+        assert_focus(target,'#availability-start')
+        assert target.locator('#availability-results img, #availability-results script').count()==0
+    run_booking_test('STEP9画面 1440px/390px・検索入力へのTab・安全なDOM',ui_search_layout)
+
+    # STEP9 第4段階: 時計・イベントを制御し、固定sleepを使わない。
+    def track_time_updates(target):
+        target.evaluate('''()=>{
+          const set=window.setTimeout, clear=window.clearTimeout;
+          window.liveTimeUpdates=new Set();window.peakTimeUpdates=0;window.oldTimeCallbacks=[];
+          window.setTimeout=(fn,delay,...args)=>{
+            if(fn.name!=='tick')return set(fn,delay,...args);
+            let id=set(()=>{liveTimeUpdates.delete(id);fn(...args);},delay);
+            liveTimeUpdates.add(id);oldTimeCallbacks.push(fn);
+            peakTimeUpdates=Math.max(peakTimeUpdates,liveTimeUpdates.size);return id;
+          };
+          window.clearTimeout=id=>{liveTimeUpdates.delete(id);clear(id);};
+        }''')
+
+    def automatic_minute_focus(target, _):
+        track_time_updates(target)
+        search_ui(target,end='2026-07-12')
+        target.locator('#availability-more').click()
+        first=target.locator('.availability-slots button').first
+        first.focus()
+        target.clock.run_for(60000)
+        assert target.locator('.availability-day').count()==14
+        assert '期間全体の空き枠：177件' in target.locator('#availability-summary').inner_text()
+        assert target.evaluate("document.activeElement.matches('.availability-day h4')")
+        remaining=target.locator('.availability-slots button').first
+        start=remaining.get_attribute('data-start');remaining.focus()
+        target.clock.run_for(60000)
+        assert target.evaluate('document.activeElement.dataset.start')==start
+        assert target.evaluate('peakTimeUpdates')==1
+        assert target.evaluate('liveTimeUpdates.size')==1
+        target.locator('#availability-toggle').click()
+        assert target.evaluate('liveTimeUpdates.size')==0
+    run_booking_test('STEP9自動 1分更新・14日展開保持・候補消失/維持の焦点・停止',automatic_minute_focus)
+
+    for prefix in ['booking','reschedule']:
+        def automatic_dialog_deadline(target, _, prefix=prefix):
+            track_time_updates(target)
+            if prefix=='booking': load_ics(target);open_booking(target)
+            else: book(target);start_change(target)
+            assert target.locator(f'#confirm-{prefix}').is_enabled()
+            if prefix=='reschedule': target.clock.run_for(3600000)
+            assert target.locator(f'#confirm-{prefix}').is_enabled() # 境界ちょうど。
+            target.clock.run_for(1)
+            assert target.locator(f'#confirm-{prefix}').is_disabled()
+            assert '1時間前' in target.locator(f'#{prefix}-hint').inner_text()
+            before=target.evaluate('localStorage.getItem(BookingStorage.key)')
+            if prefix=='booking': target.locator('#booking-form').evaluate('(form)=>form.requestSubmit()')
+            else: target.locator('#confirm-reschedule').dispatch_event('click')
+            assert target.evaluate('localStorage.getItem(BookingStorage.key)')==before
+            assert target.evaluate('peakTimeUpdates')==1
+            target.locator('#dismiss-booking' if prefix=='booking' else '#dismiss-reschedule').click()
+            assert target.evaluate('liveTimeUpdates.size')==0
+        run_booking_test(f'STEP9自動 検索なしのダイアログ境界+1ms・保存再確認 {prefix}',automatic_dialog_deadline)
+
+    def shared_timer_modal(target, _):
+        track_time_updates(target)
+        search_ui(target)
+        open_booking(target) # 通常カレンダー経由。検索を閉じない。
+        target.locator('#customer-name').focus()
+        target.clock.run_for(60000)
+        assert '期間全体の空き枠：15件' in target.locator('#availability-summary').inner_text()
+        assert_focus(target,'#customer-name')
+        assert target.locator('#confirm-booking').is_disabled()
+        assert target.evaluate('peakTimeUpdates')==1
+        target.locator('#dismiss-booking').click()
+        assert target.evaluate('liveTimeUpdates.size')==1
+        target.locator('#availability-toggle').click()
+        assert target.evaluate('liveTimeUpdates.size')==0
+        target.evaluate('oldTimeCallbacks.forEach(fn=>fn())')
+        assert target.evaluate('liveTimeUpdates.size')==0
+    run_booking_test('STEP9自動 検索/ダイアログ共通1本・背後へ焦点移動なし・旧callback無視',shared_timer_modal)
+
+    def same_page_changes(target, _):
+        search_ui(target)
+        load_ics(target)
+        open_booking(target)
+        target.locator('#confirm-booking').click()
+        assert '期間全体の空き枠：15件' in target.locator('#availability-summary').inner_text()
+        target.locator('#reservation-list .cancel-reservation-button').click()
+        target.locator('#confirm-cancel').click()
+        assert '期間全体の空き枠：16件' in target.locator('#availability-summary').inner_text()
+        # 日時変更はモード開始で検索を閉じる。保存後の再検索が最新日時を使うことを確認。
+        book(target)
+        start_change(target)
+        target.locator('#confirm-reschedule').click()
+        assert target.locator('#availability-panel').is_hidden()
+        search_ui(target)
+        start=int(datetime(2026,6,29,1,tzinfo=timezone.utc).timestamp()*1000)
+        assert target.locator(f'.availability-slots button[data-start="{start}"]').count()==1
+        assert target.locator(f'.availability-slots button[data-start="{start+3600000}"]').count()==0
+    run_booking_test('STEP9自動 同一画面の登録/取消の再計算・変更終了後の最新日時',same_page_changes)
+
+    for operation in ['register','cancel','reschedule']:
+        def real_tab_search_update(target, context, operation=operation):
+            start=int(datetime(2026,6,29,1,tzinfo=timezone.utc).timestamp()*1000)
+            if operation!='register':
+                target.evaluate('''start=>{BookingStorage.write([{id:'shared',name:'共有',email:'shared@example.com',
+                  start,end:start+1800000,status:'confirmed',createdAt:1,cancelledAt:null}]);reloadReservations();}''',start)
+            search_ui(target)
+            other=context.new_page();freeze(other);other.goto(url)
+            if operation=='register':
+                other.evaluate('''start=>BookingStorage.write([{id:'shared',name:'共有',email:'shared@example.com',
+                  start,end:start+1800000,status:'confirmed',createdAt:1,cancelledAt:null}])''',start)
+            elif operation=='cancel': other.evaluate("Reservations.cancel('shared')")
+            else:
+                other.evaluate('''()=>{const items=BookingStorage.read();items[0].start+=3600000;items[0].end+=3600000;BookingStorage.write(items);}''')
+            expected=0 if operation=='register' else 1
+            target.wait_for_function('''args=>document.querySelectorAll(`.availability-slots button[data-start="${args.start}"]`).length===args.expected''',arg={'start':start,'expected':expected})
+            if operation=='reschedule':
+                assert target.locator(f'.availability-slots button[data-start="{start+3600000}"]').count()==0
+            other.close()
+        run_booking_test(f'STEP9自動 実別タブの保存更新を全予約で反映 {operation}',real_tab_search_update)
+
+    def automatic_read_failure(target, _):
+        track_time_updates(target)
+        search_ui(target)
+        target.locator('.availability-slots button').first.focus()
+        target.evaluate('''()=>{window.realGet=Storage.prototype.getItem;
+          Storage.prototype.getItem=function(){throw Error('denied')};
+          window.dispatchEvent(new StorageEvent('storage',{key:BookingStorage.key}));}''')
+        assert target.locator('.availability-day').count()==0
+        assert_focus(target,'#availability-error')
+        assert target.evaluate('liveTimeUpdates.size')==0
+        target.evaluate("()=>{Storage.prototype.getItem=realGet;window.dispatchEvent(new Event('focus'));}")
+        assert target.locator('#availability-output').is_hidden() # 自動復旧で古い条件を再開しない。
+        target.locator('#availability-form button').click()
+        assert target.locator('.availability-slots button').count()==16
+    run_booking_test('STEP9自動 読取失敗で候補消去・エラー焦点・停止・手動再開',automatic_read_failure)
+
+    def closed_dirty_no_search(target, _):
+        search_ui(target)
+        target.locator('#availability-end').fill('2026-07-01')
+        target.evaluate('''()=>{const read=BookingStorage.read;window.searchReads=0;
+          BookingStorage.read=()=>{searchReads++;return read();};}''')
+        load_ics(target)
+        target.evaluate("window.dispatchEvent(new Event('focus'))")
+        target.clock.run_for(120000)
+        assert target.evaluate('searchReads')==0
+        assert target.locator('#availability-output').is_hidden()
+        target.locator('#availability-toggle').click()
+        target.evaluate("document.getElementById('clear-files').click();window.dispatchEvent(new Event('pageshow'))")
+        assert target.evaluate('searchReads')==0
+        assert target.locator('#availability-panel').is_hidden()
+    run_booking_test('STEP9自動 条件変更後/閉鎖後はICS・復帰・時刻で検索を再開しない',closed_dirty_no_search)
+
+    def automatic_ics_states(target, _):
+        search_ui(target,end='2026-07-12')
+        target.locator('#availability-more').click()
+        load_ics(target,event('busy',start='20260629T100000',end='20260629T103000'))
+        assert target.locator('.availability-day').count()==14
+        assert '期間全体の空き枠：177件' in target.locator('#availability-summary').inner_text()
+        load_ics(target,'bad','bad.ics')
+        assert '予定を確認できませんでした' in target.locator('#availability-summary').inner_text()
+        assert target.locator('.availability-slots button').count()==0
+        assert target.evaluate('importedEvents.size')==1
+        assert 'ご指定の期間には' not in target.locator('#availability-summary').inner_text()
+        load_ics(target) # 正常に復帰しても、先の正常な予定は保持。
+        assert '期間全体の空き枠：177件' in target.locator('#availability-summary').inner_text()
+        target.locator('#clear-files').click()
+        assert 'ほかの予定をまだ' in target.locator('#availability-summary').inner_text()
+        assert '期間全体の空き枠：178件' in target.locator('#availability-summary').inner_text()
+    run_booking_test('STEP9自動 ICS成功/追加エラー/正常復帰/クリア・既存予定/展開保持',automatic_ics_states)
+
+    for transition in ['multiple','clear-late-load','clear-late-error']:
+        def controlled_ics_notifications(target, _, transition=transition):
+            search_ui(target)
+            target.evaluate('''()=>{window.pendingReaders=[];FileReader=class{
+              readAsText(file){this.file=file;pendingReaders.push(this);}
+              abort(){this.onabort?.();}
+            };}''')
+            target.evaluate("showSelectedFiles([new File(['first'],'first.ics'),new File(['second'],'second.ics')])")
+            target.wait_for_function('pendingReaders.length===1')
+            assert '予定を確認しています' in target.locator('#availability-summary').inner_text()
+            assert target.locator('.availability-slots button').count()==0
+            if transition=='multiple':
+                target.evaluate('source=>{pendingReaders[0].result=source;pendingReaders[0].onload();}',event('same',start='20260629T100000',end='20260629T103000'))
+                target.wait_for_function('pendingReaders.length===2')
+                assert target.evaluate('pendingImports')==1
+                assert target.locator('.availability-slots button').count()==0
+                target.evaluate('source=>{pendingReaders[1].result=source;pendingReaders[1].onload();}',event('same',start='20260629T110000',end='20260629T113000'))
+                target.evaluate('async()=>{await importQueue}')
+                assert target.evaluate('pendingImports')==0 and target.evaluate('importedEvents.size')==1
+                assert '期間全体の空き枠：15件' in target.locator('#availability-summary').inner_text()
+            else:
+                target.locator('#clear-files').click()
+                assert target.locator('.availability-slots button').count()==16
+                target.evaluate("showSelectedFiles([new File(['fresh'],'fresh.ics')])")
+                target.wait_for_function('pendingReaders.length===2')
+                if transition=='clear-late-error': target.evaluate('pendingReaders[0].onerror()')
+                else: target.evaluate("pendingReaders[0].result='bad';pendingReaders[0].onload()")
+                assert '予定を確認しています' in target.locator('#availability-summary').inner_text()
+                target.evaluate('source=>{pendingReaders[1].result=source;pendingReaders[1].onload();}',empty_ics)
+                target.evaluate('async()=>{await importQueue}')
+                assert target.evaluate('icsStatus()')=='ready'
+                assert target.locator('.availability-slots button').count()==16
+                assert target.evaluate('[...importedFiles.keys()]')==['fresh.ics']
+        run_booking_test(f'STEP9自動 Reader手動完了・最終pending・旧世代無効 {transition}',controlled_ics_notifications)
+
+    for valid_start in [False,True]:
+        def resume_midnight(target, _, valid_start=valid_start):
+            track_time_updates(target)
+            start='2026-06-30' if valid_start else '2026-06-29'
+            search_ui(target,start,'2026-07-02')
+            target.evaluate('''()=>{window.testHidden=true;
+              Object.defineProperty(document,'hidden',{configurable:true,get:()=>testHidden});
+              document.dispatchEvent(new Event('visibilitychange'));}''')
+            assert target.evaluate('liveTimeUpdates.size')==0
+            target.clock.set_system_time(datetime(2026,6,29,15,tzinfo=timezone.utc))
+            target.evaluate('''()=>{testHidden=false;document.dispatchEvent(new Event('visibilitychange'));
+              for(let i=0;i<5;i++){window.dispatchEvent(new Event('pageshow'));window.dispatchEvent(new Event('focus'));}}''')
+            assert target.locator('#availability-start').input_value()==start
+            assert target.evaluate('peakTimeUpdates')==1
+            if valid_start:
+                assert target.locator('.availability-day').count()==3
+                assert target.evaluate('liveTimeUpdates.size')==1
+            else:
+                assert '日付が変わりました' in target.locator('#availability-error').inner_text()
+                assert target.locator('.availability-day').count()==0
+                assert target.evaluate('liveTimeUpdates.size')==0
+        run_booking_test(f'STEP9自動 hidden/スリープ・JST日付変更・連続復帰 valid={valid_start}',resume_midnight)
+
+    def resume_dialog_only(target, _):
+        track_time_updates(target)
+        load_ics(target);open_booking(target)
+        target.evaluate('''()=>{window.testHidden=true;Object.defineProperty(document,'hidden',{configurable:true,get:()=>testHidden});
+          document.dispatchEvent(new Event('visibilitychange'));}''')
+        target.clock.set_system_time(datetime(2026,6,29,0,0,0,1000,tzinfo=timezone.utc))
+        target.evaluate("()=>{testHidden=false;window.dispatchEvent(new Event('pageshow'));window.dispatchEvent(new Event('focus'));}")
+        assert target.locator('#confirm-booking').is_disabled()
+        assert '1時間前' in target.locator('#booking-hint').inner_text()
+        assert target.evaluate('peakTimeUpdates')==1
+        target.locator('#dismiss-booking').click()
+        assert target.evaluate('liveTimeUpdates.size')==0
+    run_booking_test('STEP9自動 検索なしダイアログの復帰時期限確認・停止',resume_dialog_only)
+
+    def focus_not_stolen(target, _):
+        search_ui(target)
+        target.locator('#availability-end').focus()
+        load_ics(target)
+        assert_focus(target,'#availability-end')
+        target.locator('#booking-search').focus()
+        target.clock.run_for(60000)
+        assert_focus(target,'#booking-search')
+        target.locator('.availability-slots button').first.click()
+        target.locator('#customer-name').focus()
+        target.evaluate("()=>{localStorage.setItem(BookingStorage.key,'broken');notifyAvailabilityChanged();}")
+        assert target.locator('.availability-day').count()==0
+        assert_focus(target,'#customer-name')
+        assert target.locator('#reservation-dialog').evaluate('(el)=>el.open')
+    run_booking_test('STEP9自動 条件入力・他操作・modalから焦点を奪わない/取得失敗',focus_not_stolen)
+
+    # STEP9 最終品質確認で見つけた境界と、受け入れ条件の補強。
+    def quality_calendar_deadline(target, _):
+        assert slot(target,0).locator('button').is_disabled()
+        assert slot(target,1).locator('button').is_disabled()
+        button=slot(target,2).locator('button')
+        assert button.is_enabled()
+        target.clock.run_for(1)
+        button.click() # 描画後に期限が切れても入力へ進まない。
+        assert not target.locator('#reservation-dialog').evaluate('(el)=>el.open')
+        assert '1時間前' in target.locator('#operation-status').inner_text()
+        assert slot(target,2).locator('button').is_disabled()
+        assert target.evaluate('localStorage.getItem(BookingStorage.key)') is None
+        seed(target,1)
+        target.locator('#reservation-list .reschedule-button').first.click()
+        assert slot(target,2).locator('button').is_disabled()
+        assert slot(target,3).locator('button').is_enabled()
+    run_booking_test('STEP9品質 カレンダー/変更先の期限表示・描画後1msのクリック拒否',quality_calendar_deadline)
+
+    for resume_event in [False,True]:
+        def clock_rollback(target, _, resume_event=resume_event):
+            track_time_updates(target)
+            search_ui(target)
+            target.clock.set_system_time(datetime(2026,6,28,23,tzinfo=timezone.utc)) # JST8:00へ戻す。
+            if resume_event:
+                target.evaluate("window.dispatchEvent(new Event('focus'))")
+                assert '期間全体の空き枠：18件' in target.locator('#availability-summary').inner_text()
+            target.clock.run_for(60000)
+            assert '期間全体の空き枠：17件' in target.locator('#availability-summary').inner_text()
+            assert target.evaluate('peakTimeUpdates')==1
+        run_booking_test(f'STEP9品質 時計の巻き戻り後も1分更新 resume={resume_event}',clock_rollback)
+
+    def quality_search_readonly(target, _):
+        seed(target,1)
+        raw=target.evaluate('localStorage.getItem(BookingStorage.key)')
+        write_count(target)
+        search_ui(target,end='2026-07-12')
+        target.locator('#availability-more').click()
+        load_ics(target,event('readonly',start='20260630T090000',end='20260630T093000'))
+        target.clock.run_for(120000)
+        target.locator('#clear-files').click()
+        target.evaluate("window.dispatchEvent(new Event('focus'));window.dispatchEvent(new Event('pageshow'))")
+        assert target.evaluate('backupWrites')==0
+        assert target.evaluate('localStorage.getItem(BookingStorage.key)')==raw
+        assert target.locator('.availability-day').count()==14
+    run_booking_test('STEP9品質 手動/自動/ICS/復帰で保存文字列不変・書込ゼロ',quality_search_readonly)
+
+    def quality_restore_search(target, _):
+        search_ui(target,'2026-06-30','2026-06-30')
+        start=int(datetime(2026,6,30,tzinfo=timezone.utc).timestamp()*1000)
+        item={'id':'restored-search','name':'復元予約','email':'restored@example.com','start':start,
+              'end':start+1800000,'status':'confirmed','createdAt':1,'cancelledAt':None}
+        restore_file(target,backup_document([item]))
+        assert target.locator('#availability-panel').is_hidden()
+        target.locator('#confirm-restore').click()
+        target.evaluate("location.hash=''")
+        target.locator('#booking-view').wait_for(state='visible')
+        target.locator('#availability-toggle').click()
+        assert target.locator('#availability-output').is_hidden()
+        target.locator('#availability-form button').click()
+        assert '期間全体の空き枠：17件' in target.locator('#availability-summary').inner_text()
+        assert target.locator(f'.availability-slots button[data-start="{start}"]').count()==0
+        assert read_bookings(target)==[item]
+    run_booking_test('STEP9品質 JSON復元後は旧候補を破棄し全復元予約で再検索',quality_restore_search)
+
+    for width in [1440,390]:
+        def quality_keyboard_flow(target, _, width=width):
+            target.set_viewport_size({'width':width,'height':900})
+            target.locator('#availability-toggle').focus();target.keyboard.press('Enter')
+            target.locator('#availability-start').fill('2026-06-30')
+            target.locator('#availability-end').fill('2026-07-01')
+            target.locator('#availability-form button').focus();target.keyboard.press('Enter')
+            assert_focus(target,'#availability-results-heading')
+            assert target.evaluate('document.documentElement.scrollWidth<=innerWidth')
+            target.locator('#availability-panel').screenshot(path=f'/tmp/step9-quality-{width}.png')
+            target.keyboard.press('Tab')
+            assert target.evaluate("document.activeElement.matches('.availability-slots button')")
+            start=target.evaluate('Number(document.activeElement.dataset.start)')
+            target.keyboard.press('Enter')
+            target.locator('#customer-name').fill('<img src=x onerror=alert(1)>'+'長'*60)
+            target.locator('#customer-email').fill('keyboard@example.com')
+            target.locator('#booking-external-ack').focus();target.keyboard.press('Space')
+            target.locator('#confirm-booking').focus();target.keyboard.press('Enter')
+            assert target.locator('#reservation-dialog').is_hidden()
+            assert_focus(target,'#availability-toggle')
+            assert read_bookings(target)[0]['start']==start
+            assert target.locator('#reservation-list img, #calendar-body img').count()==0
+            assert target.evaluate('document.documentElement.scrollWidth<=innerWidth')
+        run_booking_test(f'STEP9品質 実ブラウザー検索→予約のキーボード一連操作・長文/XSS {width}px',quality_keyboard_flow)
+
+    def quality_invalid_future_date(target, _):
+        for start in ['2027-02-29','2027-02-30']:
+            message=target.evaluate('''start=>{
+              try{AvailabilitySearch.validateCriteria({startDate:start,endDate:'2027-03-05'},Date.UTC(2026,5,29));return '';}
+              catch(e){return e.message;}
+            }''',start)
+            assert message=='正しい日付を指定してください。'
+        result=search_result(target,now='2026-06-29T00:10:00Z')
+        assert result['days'][0]['slots'][0]['start']==int(datetime(2026,6,29,1,30,tzinfo=timezone.utc).timestamp()*1000)
+    run_booking_test('STEP9品質 将来の存在しない日付を補正しない・9:10の10:00拒否/10:30許可',quality_invalid_future_date)
+
+    def quality_large_search(target, _):
+        # 時計はcontext内の全ページに共有されるため、独立した実時計contextで測る。
+        benchmark_errors=[]
+        with browser.new_context(timezone_id='Asia/Tokyo') as benchmark_context:
+            benchmark=benchmark_context.new_page()
+            benchmark.on('pageerror',lambda error:benchmark_errors.append(str(error)))
+            benchmark.goto(url)
+            seed(benchmark,5000)
+            metrics=benchmark.evaluate('''()=>{
+          const before=localStorage.getItem(BookingStorage.key), begin=performance.now();
+          const reservations=BookingStorage.read(), readEnd=performance.now();
+          const events=Array.from({length:1000},(_,i)=>({start:Date.UTC(2026,5,29)+i*60000,
+            end:Date.UTC(2026,5,29)+i*60000+3600000,status:'CONFIRMED'}));
+          const result=AvailabilitySearch.calculate({criteria:{startDate:'2026-06-29',endDate:'2026-07-12'},
+            now:Date.UTC(2026,5,29),icsStatus:'ready',events,reservations});
+          return {reservations:reservations.length,events:events.length,readMs:readEnd-begin,
+            calculateMs:performance.now()-readEnd,days:result.days.length,total:result.total,
+            unchanged:before===localStorage.getItem(BookingStorage.key)};
+            }''')
+        assert not benchmark_errors,benchmark_errors
+        assert metrics['reservations']==5001 and metrics['events']==1000
+        assert metrics['days']==14 and metrics['total']==0 and metrics['unchanged']
+        assert 0<metrics['readMs']<10000 and 0<metrics['calculateMs']<10000 # 固定時計の混入と極端な退行を検出。
+        print('STEP9_SEARCH_METRICS '+json.dumps(metrics))
+    run_booking_test('STEP9品質 5000確定予約/1000ICSの全件読取・14日計算・保存不変',quality_large_search)
 
     print(json.dumps({'sample_events': len(events), 'browser_errors': errors, 'passed': len(passed), 'failed': len(failures), 'test_groups': passed, 'failures': failures}, ensure_ascii=False))
     assert not failures, failures
